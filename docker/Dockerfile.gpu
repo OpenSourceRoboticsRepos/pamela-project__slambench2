@@ -1,0 +1,59 @@
+# SLAMBench2 (ICRA 2018) -- GPU variant (CUDA 11.8 / OpenCL) layered on the CPU replication image.
+#
+# Adds the GPU libraries benchmarked in the paper: kfusion-cuda, kfusion-opencl, infinitam-cuda and
+# ElasticFusion (efusion-cuda), compiled for the RTX 3090 (sm_86; CUDA >= 11.1 required for sm_86).
+# The CPU libraries of docker/Dockerfile.demo stay in the image, so the GPU demo compares both.
+#
+# Build (from the repository root, after building docker/Dockerfile.demo):
+#   docker build --progress=plain -f docker/Dockerfile.demo -t osrr/pamela-project__slambench2:demo .
+#   docker build --progress=plain -f docker/Dockerfile.gpu  -t osrr/pamela-project__slambench2:gpu .
+# Run (TUM fr1/xyz cached in /path/to/cache by the CPU demo, or downloaded):
+#   docker run --rm --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all --name osrr_slambench2_gpu \
+#       -v /path/to/cache:/data osrr/pamela-project__slambench2:gpu
+# DEMO_ALGOS defaults to "kfusion-cuda kfusion-opencl infinitam-cuda efusion kfusion-cpp kfusion-openmp
+# infinitam orbslam2 lsdslam"; logs go to /data/out_gpu.
+ARG BASE=osrr/pamela-project__slambench2:demo
+
+# CUDA 11.8 toolkit without the big math libraries (cuBLAS/cuFFT/cuSPARSE/NPP... are not used) and
+# without compat/ (the forward-compat libcuda must not shadow the host driver's).
+FROM nvidia/cuda:11.8.0-devel-ubuntu22.04 AS cuda
+RUN cd /usr/local/cuda-11.8 && rm -rf compat compute-sanitizer doc gds nsight* \
+    && cd targets/x86_64-linux/lib && rm -rf libcublas* libcufft* libcusparse* libcusolver* libnpp* \
+       libcurand* libnvjpeg* libnvblas* libcupti* libnvperf* stubs/libcublas* stubs/libcufft* \
+       stubs/libcusparse* stubs/libcusolver* stubs/libnpp* stubs/libcurand* stubs/libnvjpeg*
+
+FROM ${BASE}
+COPY --from=cuda /usr/local/cuda-11.8 /usr/local/cuda-11.8
+RUN ln -sfn /usr/local/cuda-11.8 /usr/local/cuda \
+    && mkdir -p /etc/OpenCL/vendors && echo libnvidia-opencl.so.1 > /etc/OpenCL/vendors/nvidia.icd \
+    && echo /usr/local/cuda/lib64 > /etc/ld.so.conf.d/cuda.conf && ldconfig
+ENV PATH=/usr/local/cuda/bin:${PATH} \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
+WORKDIR /slambench2
+
+# ElasticFusion fork (benchmarks.json "efusion") + replication patches:
+#  - efusion_cuda11.sh: __shfl_down (removed for sm_70+) -> __shfl_down_sync
+#  - efusion_egl.py: headless EGL OpenGL context instead of an X11/GLX window; link EGL and -Bsymbolic
+#    (otherwise Eigen 3.2 JacobiSVD calls bind to the loader's exported Eigen 3.3 instances -> assertion)
+#  - efusion_depth_scale.py: depth to millimetres (same .slam depth-unit change as kfusion_depth_scale.py)
+COPY docker/patches /opt/patches
+RUN make efusion SBQUIET=1 \
+    && sh /opt/patches/efusion_cuda11.sh benchmarks/efusion/src/original \
+    && python3 /opt/patches/efusion_egl.py benchmarks/efusion/src/original \
+    && python3 /opt/patches/efusion_depth_scale.py benchmarks/efusion/src/original/efusion_library.cpp
+
+# Reconfigure the existing build tree with CUDA/OpenCL. No GPU is visible during `docker build`, so the
+# compute capability is given explicitly (InfiniTAM's CUDACheckCompute would otherwise run a GPU probe):
+# SASS for sm_86 plus compute_86 PTX. kfusion picks up OpenCL from the CUDA toolkit's libOpenCL/headers.
+RUN cd build && cmake -DAPPS=kfusion,orbslam2,lsdslam,infinitam,efusion \
+        -DCUDA_TOOLKIT_ROOT_DIR=/usr/local/cuda -DCUDA_COMPUTE_CAPABILITY=86 \
+        "-DCUDA_NVCC_FLAGS=-gencode;arch=compute_86,code=sm_86;-gencode;arch=compute_86,code=compute_86" . \
+    && LDFLAGS=-rdynamic make ${MAKEFLAGS} \
+    && ls lib | grep -E "cuda|opencl"
+
+COPY docker/demo /opt/demo
+RUN chmod +x /opt/demo/*.sh
+ENV DEMO_ALGOS="kfusion-cuda kfusion-opencl infinitam-cuda efusion kfusion-cpp kfusion-openmp infinitam orbslam2 lsdslam" \
+    DEMO_OUT=/data/out_gpu
+CMD ["/opt/demo/run_demo.sh"]

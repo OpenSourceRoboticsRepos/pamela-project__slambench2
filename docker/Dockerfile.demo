@@ -1,0 +1,84 @@
+# SLAMBench2 (ICRA 2018) -- CPU-only replication image.
+#
+# Builds the SLAMBench framework (current HEAD) plus the CPU variants of the algorithms
+# benchmarked in the ICRA 2018 paper: KinectFusion (cpp, openmp, notoon), ORB-SLAM2 (original),
+# LSD-SLAM (cpp) and InfiniTAM v2 (cpp). CUDA/OpenCL variants are skipped.
+#
+# Build (from the repository root):
+#   docker build --progress=plain -f docker/Dockerfile.demo -t osrr/pamela-project__slambench2:demo .
+# Run the head-to-head demo (downloads TUM fr1/xyz, 448 MB, into the mounted cache if missing,
+# converts it to the .slam format, runs every algorithm, prints ATE/timing/memory and
+# "[demo] RESULT: PASS|FAIL"):
+#   docker run --rm --name osrr_slambench2 -v /path/to/cache:/data \
+#       osrr/pamela-project__slambench2:demo
+# Options (env): DEMO_DATASETS="tum_fr1_xyz icl_lr2" (icl_lr2 = ICL-NUIM living room traj2 loop,
+#   2.0 GB download), DEMO_FRAMES (0 = whole sequence), DEMO_ALGOS (subset of
+#   "kfusion-cpp kfusion-openmp orbslam2 lsdslam infinitam"), DEMO_THREADS (OMP threads, 3).
+FROM ubuntu:18.04 AS deps
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG JOBS=3
+ENV MAKEFLAGS=-j${JOBS}
+
+# README "Ubuntu 18.04" dependency list + python3 (Makefile generators use f-strings)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libvtk6.3 libvtk6-dev unzip libflann-dev wget mercurial git gcc g++ cmake python3 python3-numpy \
+      freeglut3 freeglut3-dev libglew-dev libglu1-mesa libglu1-mesa-dev libgl1-mesa-glx libgl1-mesa-dev \
+      libxmu-dev libxi-dev libboost-all-dev cvs libgoogle-glog-dev libatlas-base-dev gfortran \
+      libgtk2.0-dev libyaml-dev build-essential libyaml-cpp-dev \
+      libopencv-dev liblapack-dev libblas-dev libpng-dev libjpeg-dev ca-certificates p7zip-full \
+      time procps bc \
+    && ln -sf /usr/bin/python3 /usr/bin/python \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git config --global user.email "you@example.com" && git config --global user.name "Your Name"
+
+# Dependencies through SLAMBench's own makefiles (pinned versions: Eigen 3.2.10, TooN, Pangolin Mar-18,
+# SuiteSparse 4.3.1, g2o). OpenCV comes from apt (3.2) instead of the 3.4.3 source build.
+WORKDIR /slambench2
+COPY Makefile /slambench2/Makefile
+COPY framework/makefiles /slambench2/framework/makefiles
+COPY benchmarks/benchmarks.json /slambench2/benchmarks/benchmarks.json
+COPY datasets/datasets.repos /slambench2/datasets/datasets.repos
+RUN make eigen3 toon SBQUIET=1
+RUN make suitesparse SBQUIET=1
+RUN make g2o SBQUIET=1
+RUN make pangolin SBQUIET=1
+
+# Algorithms (cloned from the pamela-project forks referenced in benchmarks.json)
+# rotted: kfusion repo URL in benchmarks.json is "ttps://..." (typo) -> fixed in the image copy only
+RUN sed -i 's#"ttps://#"https://#' benchmarks/benchmarks.json \
+    && make kfusion orbslam2 lsdslam infinitam SBQUIET=1 \
+    && make ./benchmarks/orbslam2/src/original/Vocabulary/ORBvoc.txt
+
+# Framework + algorithms.
+# The top-level Makefile runs `cmake -U * -Bbuild -H. ... ..`: the unquoted glob plus the trailing `..`
+# make CMake 3.10 (Ubuntu 18.04) take "/" as the source dir; CMake >= 3.13 gives -H precedence.
+# -> use the CMake 3.16 release binary (the version of Ubuntu 20.04, also listed in the README).
+RUN wget -q https://github.com/Kitware/CMake/releases/download/v3.16.9/cmake-3.16.9-Linux-x86_64.tar.gz \
+    && tar xzf cmake-3.16.9-Linux-x86_64.tar.gz -C /opt && rm cmake-3.16.9-Linux-x86_64.tar.gz
+ENV PATH=/opt/cmake-3.16.9-Linux-x86_64/bin:${PATH}
+# framework/tools/accuracy-tools does find_package(PCL REQUIRED) (README lists PCL only under `make deps`)
+# libpcl-dev pulls libopenni2-dev; when OpenNI2 is found, framework/shared/CMakeLists.txt:165 hits a CMake
+# syntax error (`${OPENNI2_INCLUDE_PATHS#}`), so the OpenNI2 dev package is removed again (no live camera needed).
+RUN apt-get update && apt-get install -y --no-install-recommends libpcl-dev && rm -rf /var/lib/apt/lists/* \
+    && dpkg -r --force-depends libopenni2-dev
+COPY . /slambench2
+RUN sed -i 's#"ttps://#"https://#' /slambench2/benchmarks/benchmarks.json
+
+FROM deps AS final
+# API drift: the framework renamed TypedParameter::_ptr -> ptr_, but the pinned algorithm forks still use _ptr.
+# lsdslam/src/original (openFabMap) needs OpenCV 2.4 nonfree -> dropped; the paper benchmarks lsdslam "cpp".
+RUN sed -i -E 's/\b_ptr\b/ptr_/g' benchmarks/infinitam/src/original/ITAMConstants.h \
+        benchmarks/kfusion/src/original/kfusion_library.cpp benchmarks/orbslam2/src/original/orbslam2_library.cpp \
+    && rm -rf benchmarks/lsdslam/src/original \
+    && python3 docker/patches/kfusion_depth_scale.py benchmarks/kfusion/src/original/kfusion_library.cpp
+# The algorithm .so files resolve framework symbols (e.g. typeinfo for slambench::values::Value) from the
+# loader executable; with cmake_minimum_required(3.10) (CMP0065 NEW) it is no longer linked with -rdynamic,
+# so dlopen fails with "undefined symbol" -> LDFLAGS=-rdynamic (CMake seeds CMAKE_*_LINKER_FLAGS from it).
+RUN LDFLAGS=-rdynamic make slambench APPS=kfusion,orbslam2,lsdslam,infinitam SBQUIET=1 \
+    && ls build/bin build/lib
+
+COPY docker/demo /opt/demo
+RUN chmod +x /opt/demo/*.sh
+CMD ["/opt/demo/run_demo.sh"]

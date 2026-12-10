@@ -1,0 +1,6 @@
+# BuildKit per-Dockerfile ignore (overrides the upstream .dockerignore, which excludes docker/)
+.git
+build/
+deps/
+docker/tmp
+datasets/**/*.slam
